@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import base64
 import io
-from typing import Iterator
+from collections.abc import Iterator
 
 try:
     from PIL import Image
@@ -82,7 +82,7 @@ class GuacScreen:
             )
         self.default_size = (width, height)
         # layer 0 = visible screen (black, opaque); negatives/positives = buffers
-        self._layers: dict[int, "Image.Image"] = {
+        self._layers: dict[int, Image.Image] = {
             0: Image.new("RGBA", (width, height), (0, 0, 0, 255))
         }
         self._streams: dict[int, dict] = {}
@@ -92,7 +92,7 @@ class GuacScreen:
         # layer 0 for display; without this the screen looks blank.
         self._moves: dict[int, tuple[int, int, int, int]] = {}
 
-    def _layer(self, lid: int) -> "Image.Image":
+    def _layer(self, lid: int) -> Image.Image:
         img = self._layers.get(lid)
         if img is None:
             img = Image.new("RGBA", self.default_size, (0, 0, 0, 0))
@@ -177,15 +177,15 @@ class GuacScreen:
             cur = parent
         return x, y
 
-    def _compose(self) -> "Image.Image":
+    def _compose(self) -> Image.Image:
         """Composite layer 0 with all its child layers, in z-order at position."""
         screen = self._layers[0].copy()
-        children = [l for l in self._layers if l > 0]
+        children = [lid for lid in self._layers if lid > 0]
 
-        def z_of(l: int) -> int:
-            return self._moves[l][3] if l in self._moves else 0
+        def z_of(lid: int) -> int:
+            return self._moves[lid][3] if lid in self._moves else 0
 
-        for lid in sorted(children, key=lambda l: (z_of(l), l)):
+        for lid in sorted(children, key=lambda lid: (z_of(lid), lid)):
             ax, ay = self._abs_pos(lid)
             screen.alpha_composite(self._layers[lid], (ax, ay))
         return screen

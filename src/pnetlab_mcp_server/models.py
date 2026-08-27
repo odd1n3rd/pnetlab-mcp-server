@@ -31,11 +31,17 @@ class AddNodeInput(BaseModel):
         description="Ethernet interface groups. For IOL, 1 group = ports e0/0..e0/3.",
     )
     serial: int = Field(default=0, description="Serial interface count")
-    image: str = Field(default="", description="Specific image filename (template default if empty)")
-    icon: str = Field(default="Router.png", description="Canvas icon (e.g. Router.png, Switch.png, Desktop.png)")
+    image: str = Field(
+        default="", description="Specific image filename (template default if empty)"
+    )
+    icon: str = Field(
+        default="Router.png", description="Canvas icon (e.g. Router.png, Switch.png, Desktop.png)"
+    )
     nvram: int = Field(default=1024, description="NVRAM in KB (IOL/dynamips)")
     console: str = Field(default="telnet", description="Console type")
     left: int = Field(default=100, description="Canvas X position")
     top: int = Field(default=200, description="Canvas Y position")
-    config: str = Field(default="1", description="Startup-config: '1'=enabled (loads on boot), '0'=none")
+    config: str = Field(
+        default="1", description="Startup-config: '1'=enabled (loads on boot), '0'=none"
+    )
     delay: int = Field(default=0, description="Boot delay in seconds")

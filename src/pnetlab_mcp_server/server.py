@@ -167,7 +167,10 @@ async def delete_lab(lab_path: str, delete_file: bool = False) -> str:
     client = _get_client()
     try:
         result = await client.delete_lab(lab_path, remove_file=delete_file)
-        what = "deleted (session + .unl file removed)" if delete_file else "session destroyed (.unl kept)"
+        what = (
+            "deleted (session + .unl file removed)"
+            if delete_file else "session destroyed (.unl kept)"
+        )
         return f"Lab '{lab_path}' {what}.\n{_fmt(result)}"
     except PNetLabClientError as exc:
         return f"Error deleting lab: {exc}"
@@ -230,11 +233,25 @@ async def add_node(
         return f"Error adding node: {exc}"
 
 
-@mcp.tool(name="start_node", description="Start a single node in a lab.")
-async def start_node(lab_path: str, node_id: int) -> str:
+@mcp.tool(
+    name="start_node",
+    description=(
+        "Start a single node in a lab. Pass wait=True to block until the node "
+        "reports status 'running' (up to timeout seconds, default 60) instead of "
+        "returning as soon as the start is accepted — use this instead of a "
+        "guessed sleep before console/GUI tools need the node up."
+    ),
+)
+async def start_node(
+    lab_path: str,
+    node_id: int,
+    wait: bool = False,
+    timeout: float = 60.0,
+) -> str:
     client = _get_client()
     try:
-        return f"Node {node_id} started.\n{_fmt(await client.start_node(lab_path, node_id))}"
+        res = await client.start_node(lab_path, node_id, wait=wait, timeout=timeout)
+        return f"Node {node_id} started.\n{_fmt(res)}"
     except PNetLabClientError as exc:
         return f"Error starting node {node_id}: {exc}"
 
@@ -248,11 +265,20 @@ async def stop_node(lab_path: str, node_id: int) -> str:
         return f"Error stopping node {node_id}: {exc}"
 
 
-@mcp.tool(name="start_all", description="Start all nodes in a lab.")
-async def start_all(lab_path: str) -> str:
+@mcp.tool(
+    name="start_all",
+    description=(
+        "Start all nodes in a lab. Pass wait=True to block until every started "
+        "node reports 'running' (up to timeout seconds, default 90) — the result "
+        "then splits nodes into 'running' vs 'still_starting' instead of just "
+        "acknowledging the start requests."
+    ),
+)
+async def start_all(lab_path: str, wait: bool = False, timeout: float = 90.0) -> str:
     client = _get_client()
     try:
-        return f"Starting all nodes.\n{_fmt(await client.start_all_nodes(lab_path))}"
+        res = await client.start_all_nodes(lab_path, wait=wait, timeout=timeout)
+        return f"Starting all nodes.\n{_fmt(res)}"
     except PNetLabClientError as exc:
         return f"Error starting all nodes: {exc}"
 
@@ -300,7 +326,9 @@ async def wipe_node(lab_path: str, node_id: int) -> str:
 
 @mcp.tool(
     name="get_node_status",
-    description="Get a node's status (0=stopped,1=building,2=running), console URL, and interfaces.",
+    description=(
+        "Get a node's status (0=stopped,1=building,2=running), console URL, and interfaces."
+    ),
 )
 async def get_node_status(lab_path: str, node_id: int) -> str:
     client = _get_client()
@@ -312,6 +340,26 @@ async def get_node_status(lab_path: str, node_id: int) -> str:
         return _fmt(node)
     except PNetLabClientError as exc:
         return f"Error getting node status: {exc}"
+
+
+@mcp.tool(
+    name="find_node",
+    description=(
+        "Find a node's id by display name, without parsing full get_lab output. "
+        "Case-insensitive substring match by default; pass exact=True for a "
+        "full-name match. Names aren't unique in PNETLab, so this can return "
+        "multiple matches — check the count before assuming there's only one."
+    ),
+)
+async def find_node(lab_path: str, name: str, exact: bool = False) -> str:
+    client = _get_client()
+    try:
+        matches = await client.find_node(lab_path, name, exact=exact)
+        if not matches:
+            return f"No node matching '{name}' found."
+        return _fmt(matches)
+    except PNetLabClientError as exc:
+        return f"Error finding node: {exc}"
 
 
 # --- Configuration ---------------------------------------------------------
@@ -533,7 +581,8 @@ async def get_template_options(template: str) -> str:
 async def create_folder(name: str, path: str = "/") -> str:
     client = _get_client()
     try:
-        return f"Folder '{name}' created in '{path}'.\n{_fmt(await client.create_folder(path, name))}"
+        result = await client.create_folder(path, name)
+        return f"Folder '{name}' created in '{path}'.\n{_fmt(result)}"
     except PNetLabClientError as exc:
         return f"Error creating folder: {exc}"
 

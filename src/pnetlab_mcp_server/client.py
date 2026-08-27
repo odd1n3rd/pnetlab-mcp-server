@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import logging
 import ssl
+import time
 import urllib.parse
 from typing import Any
 
@@ -46,6 +48,15 @@ logger = logging.getLogger(__name__)
 
 _ENTER_KEYSYM = 65293  # X11 keysym for Return
 _MOUSE_BUTTON_MASK = {"left": 1, "middle": 2, "right": 4}  # Guacamole mouse button bits
+
+try:
+    from websockets.exceptions import ConnectionClosed as _ConnectionClosed
+except ImportError:  # pragma: no cover - surfaced by _open_console_ws with a clear message
+    _ConnectionClosed = None
+
+# except-clause tuple for send_console/send_mouse's contention retry — empty when
+# 'websockets' isn't installed, so those calls fail fast via _open_console_ws instead.
+_WS_CLOSED_EXC: tuple = (_ConnectionClosed,) if _ConnectionClosed is not None else ()
 
 
 def _guac_instr(*elements: Any) -> str:
@@ -77,7 +88,11 @@ def iol_interface_index(port: str | int) -> int:
     """
     if isinstance(port, int):
         return port
-    port = str(port).strip().lower().lstrip("e").lstrip("thernet").strip()
+    port = str(port).strip().lower()
+    if port.startswith("ethernet"):
+        port = port[len("ethernet"):]
+    elif port.startswith("e"):
+        port = port[1:]
     if "/" in port:
         group, num = port.split("/", 1)
         return int(num) * 16 + int(group)
@@ -115,13 +130,29 @@ class PNetLabClient:
         )
         self._authenticated = False
         self._current_lab: str | None = None
+        self._node_locks: dict[int, asyncio.Lock] = {}
+
+    def _node_lock(self, node_id: int) -> asyncio.Lock:
+        """Per-node lock serializing console access within this process.
+
+        A node's telnet/VNC console allows only ONE connection at a time
+        server-side; without this, two concurrent calls from this same
+        process (e.g. an agent firing mouse_click and read_console back to
+        back) would race for it and burn through send_console/send_mouse's
+        retry-with-backoff on each other instead of just queuing.
+        """
+        lock = self._node_locks.get(node_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._node_locks[node_id] = lock
+        return lock
 
     # --- lifecycle ---------------------------------------------------------
 
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def __aenter__(self) -> "PNetLabClient":
+    async def __aenter__(self) -> PNetLabClient:
         await self.login()
         return self
 
@@ -140,17 +171,18 @@ class PNetLabClient:
         """
         try:
             body = resp.json()
-        except Exception:
+        except Exception as exc:
             if resp.status_code >= 400:
                 raise PNetLabClientError(
                     f"HTTP {resp.status_code}", code=resp.status_code, detail=resp.text[:500]
-                )
+                ) from exc
             return resp.text
 
         code = body.get("code", resp.status_code) if isinstance(body, dict) else resp.status_code
         status = body.get("status") if isinstance(body, dict) else None
         if int(code) >= 400 or status in {"fail", "unauthorized", "error"}:
-            msg = body.get("message", "request failed") if isinstance(body, dict) else "request failed"
+            default_msg = "request failed"
+            msg = body.get("message", default_msg) if isinstance(body, dict) else default_msg
             raise PNetLabClientError(str(msg), code=int(code), detail=str(body)[:500])
         # Prefer the data/update payload when present, else the whole body.
         if isinstance(body, dict):
@@ -215,7 +247,10 @@ class PNetLabClient:
         try:
             body = resp.json()
             ok = bool(body.get("result", False)) or body.get("status") == "success"
-            msg = body.get("message") or (body.get("data") or {}).get("data") if isinstance(body, dict) else ""
+            if isinstance(body, dict):
+                msg = body.get("message") or (body.get("data") or {}).get("data")
+            else:
+                msg = ""
         except Exception:
             # Some builds 302-redirect on success instead of returning JSON.
             ok = resp.status_code in (200, 302)
@@ -295,7 +330,9 @@ class PNetLabClient:
 
     async def get_node(self, lab_path: str, node_id: int) -> dict[str, Any]:
         nodes = await self.list_nodes(lab_path)
-        node = nodes.get(str(node_id)) or nodes.get(int(node_id)) if isinstance(nodes, dict) else None
+        node = None
+        if isinstance(nodes, dict):
+            node = nodes.get(str(node_id)) or nodes.get(int(node_id))
         if not node:
             raise PNetLabClientError(f"Node {node_id} not found in lab", code=404)
         # Surface the interface index->name map (critical for IOL wiring).
@@ -306,9 +343,34 @@ class PNetLabClient:
     async def get_node_status(self, lab_path: str, node_id: int) -> dict[str, Any]:
         return await self.get_node(lab_path, node_id)
 
+    async def find_node(
+        self, lab_path: str, name: str, *, exact: bool = False
+    ) -> list[dict[str, Any]]:
+        """Find nodes by display name, without the caller parsing full get_lab output.
+
+        Case-insensitive substring match by default (``exact=True`` for an
+        exact, still case-insensitive, match). Names aren't unique in
+        PNETLab, so this returns every match — check the count before
+        assuming a single result.
+        """
+        nodes = await self.list_nodes(lab_path)
+        name_l = name.lower()
+        matches = []
+        for nid, node in (nodes or {}).items():
+            node_name = str(node.get("name", ""))
+            hit = node_name.lower() == name_l if exact else name_l in node_name.lower()
+            if hit:
+                matches.append({
+                    "id": int(node.get("id", nid)),
+                    "name": node_name,
+                    "status": node.get("status"),
+                    "template": node.get("template"),
+                })
+        return matches
+
     # --- node lifecycle ----------------------------------------------------
 
-    async def add_node(self, lab_path: str, node: "Any") -> Any:
+    async def add_node(self, lab_path: str, node: Any) -> Any:
         """Add a node.  ``node`` is an AddNodeInput; we build the PNETLab body from it.
 
         Nodes are created with ``config=1`` (startup-config enabled) so configs
@@ -355,20 +417,84 @@ class PNetLabClient:
             }
         return result
 
-    async def start_node(self, lab_path: str, node_id: int) -> Any:
+    async def _poll_node_status(
+        self, lab_path: str, node_id: int, target: int, timeout: float, interval: float
+    ) -> int:
+        """Poll a node's status until it reaches ``target`` or ``timeout`` elapses.
+
+        Returns the last observed status — may differ from ``target`` on timeout.
+        """
+        deadline = time.monotonic() + timeout
+        status = -1
+        while True:
+            node = await self.get_node(lab_path, node_id)
+            status = int(node.get("status", -1))
+            if status == target or time.monotonic() >= deadline:
+                return status
+            await asyncio.sleep(interval)
+
+    async def start_node(
+        self,
+        lab_path: str,
+        node_id: int,
+        *,
+        wait: bool = False,
+        timeout: float = 60.0,
+        poll_interval: float = 2.0,
+    ) -> Any:
+        """Start a node. With ``wait=True``, polls status until it reaches
+        'running' (2) or ``timeout`` seconds elapse, instead of returning as
+        soon as the start request is accepted — avoids callers guessing a
+        fixed sleep before the console/GUI is actually usable.
+        """
         await self._ensure_lab(lab_path)
-        return await self._api_post("/api/labs/session/nodes/start", {"id": node_id})
+        result = await self._api_post("/api/labs/session/nodes/start", {"id": node_id})
+        if not wait:
+            return result
+        status = await self._poll_node_status(lab_path, node_id, 2, timeout, poll_interval)
+        return {
+            "start_result": result, "status": status,
+            "running": status == 2, "timed_out": status != 2,
+        }
 
     async def stop_node(self, lab_path: str, node_id: int) -> Any:
         await self._ensure_lab(lab_path)
         return await self._api_post("/api/labs/session/nodes/stop", {"id": node_id})
 
-    async def start_all_nodes(self, lab_path: str) -> Any:
+    async def start_all_nodes(
+        self,
+        lab_path: str,
+        *,
+        wait: bool = False,
+        timeout: float = 90.0,
+        poll_interval: float = 2.0,
+    ) -> Any:
+        """Start every node in the lab. With ``wait=True``, polls the lab's
+        topology until all started nodes report 'running' (2) or ``timeout``
+        elapses, batching one topology fetch per poll tick rather than one
+        status call per node.
+        """
         nodes = await self.list_nodes(lab_path)
         ids = [int(n["id"]) for n in nodes.values()] if isinstance(nodes, dict) else []
         for nid in ids:
             await self._api_post("/api/labs/session/nodes/start", {"id": nid})
-        return {"started": ids}
+        if not wait or not ids:
+            return {"started": ids}
+
+        deadline = time.monotonic() + timeout
+        pending = set(ids)
+        running: set[int] = set()
+        while pending and time.monotonic() < deadline:
+            await asyncio.sleep(poll_interval)
+            current = await self.list_nodes(lab_path)
+            for nid in list(pending):
+                node = None
+                if isinstance(current, dict):
+                    node = current.get(str(nid)) or current.get(nid)
+                if node and int(node.get("status", -1)) == 2:
+                    running.add(nid)
+                    pending.discard(nid)
+        return {"started": ids, "running": sorted(running), "still_starting": sorted(pending)}
 
     async def stop_all_nodes(self, lab_path: str) -> Any:
         nodes = await self.list_nodes(lab_path)
@@ -572,10 +698,8 @@ class PNetLabClient:
             await asyncio.sleep(1.5)
         finally:
             reader.cancel()
-            try:
+            with contextlib.suppress(Exception):
                 await ws.close()
-            except Exception:
-                pass
 
     async def send_console(
         self,
@@ -600,31 +724,31 @@ class PNetLabClient:
         open browser console tab, or a stuck line from prior use) guacd closes
         the tunnel with 1000/797.  This retries a few times with backoff so
         transient contention self-heals.
+
+        Also serialized by :meth:`_node_lock` against other console/mouse calls
+        to the same node from this process, so concurrent calls queue instead
+        of contesting the single server-side connection with each other.
         """
         await self._ensure_lab(lab_path)
-        try:
-            from websockets.exceptions import ConnectionClosed as closed
-        except ImportError:
-            closed = ()  # _open_console_ws will raise a clear PNetLabClientError
-
-        last: Exception | None = None
-        for attempt in range(1, max(1, retries) + 1):
-            try:
-                await self._send_console_once(node_id, commands, settle, per_line)
-                return {"node_id": node_id, "lines_sent": len(commands), "attempts": attempt}
-            except closed as exc:  # console contested — back off and retry
-                last = exc
-                logger.info(
-                    "Console for node %s closed (%s); attempt %d/%d, retrying in %.0fs",
-                    node_id, exc, attempt, retries, retry_wait,
-                )
-                if attempt < retries:
-                    await asyncio.sleep(retry_wait)
-        raise PNetLabClientError(
-            f"Console for node {node_id} was unavailable after {retries} attempts "
-            f"(single-connection — close any open browser console tab for it, or "
-            f"reload the node for a fresh console). Last: {last}"
-        )
+        async with self._node_lock(node_id):
+            last: Exception | None = None
+            for attempt in range(1, max(1, retries) + 1):
+                try:
+                    await self._send_console_once(node_id, commands, settle, per_line)
+                    return {"node_id": node_id, "lines_sent": len(commands), "attempts": attempt}
+                except _WS_CLOSED_EXC as exc:  # console contested — back off and retry
+                    last = exc
+                    logger.info(
+                        "Console for node %s closed (%s); attempt %d/%d, retrying in %.0fs",
+                        node_id, exc, attempt, retries, retry_wait,
+                    )
+                    if attempt < retries:
+                        await asyncio.sleep(retry_wait)
+            raise PNetLabClientError(
+                f"Console for node {node_id} was unavailable after {retries} attempts "
+                f"(single-connection — close any open browser console tab for it, or "
+                f"reload the node for a fresh console). Last: {last}"
+            )
 
     async def _send_mouse_once(
         self,
@@ -696,10 +820,8 @@ class PNetLabClient:
             await asyncio.sleep(capture_wait if capture else 0.8)  # let the redraw settle
         finally:
             reader.cancel()
-            try:
+            with contextlib.suppress(Exception):
                 await ws.close()
-            except Exception:
-                pass
         return screen.png() if screen is not None else None
 
     async def send_mouse(
@@ -732,39 +854,37 @@ class PNetLabClient:
         get a faster, ack-only call.
 
         Same single-connection contention as :meth:`send_console` — retries
-        with backoff if guacd closes the tunnel (1000/797).
+        with backoff if guacd closes the tunnel (1000/797). Also serialized by
+        :meth:`_node_lock` against other console/mouse calls to this node from
+        this process.
         """
         await self._ensure_lab(lab_path)
-        try:
-            from websockets.exceptions import ConnectionClosed as closed
-        except ImportError:
-            closed = ()  # _open_console_ws will raise a clear PNetLabClientError
-
-        last: Exception | None = None
-        for attempt in range(1, max(1, retries) + 1):
-            try:
-                png = await self._send_mouse_once(
-                    node_id, x, y, button or None, clicks, scroll,
-                    capture=capture, capture_wait=capture_wait,
-                )
-                info = {
-                    "node_id": node_id, "x": x, "y": y, "button": button,
-                    "clicks": clicks, "scroll": scroll, "attempts": attempt,
-                }
-                return info, png
-            except closed as exc:  # console contested — back off and retry
-                last = exc
-                logger.info(
-                    "Console for node %s closed (%s) during mouse action; attempt %d/%d, "
-                    "retrying in %.0fs", node_id, exc, attempt, retries, retry_wait,
-                )
-                if attempt < retries:
-                    await asyncio.sleep(retry_wait)
-        raise PNetLabClientError(
-            f"Console for node {node_id} was unavailable after {retries} attempts "
-            f"(single-connection — close any open browser console tab for it, or "
-            f"reload the node for a fresh console). Last: {last}"
-        )
+        async with self._node_lock(node_id):
+            last: Exception | None = None
+            for attempt in range(1, max(1, retries) + 1):
+                try:
+                    png = await self._send_mouse_once(
+                        node_id, x, y, button or None, clicks, scroll,
+                        capture=capture, capture_wait=capture_wait,
+                    )
+                    info = {
+                        "node_id": node_id, "x": x, "y": y, "button": button,
+                        "clicks": clicks, "scroll": scroll, "attempts": attempt,
+                    }
+                    return info, png
+                except _WS_CLOSED_EXC as exc:  # console contested — back off and retry
+                    last = exc
+                    logger.info(
+                        "Console for node %s closed (%s) during mouse action; attempt %d/%d, "
+                        "retrying in %.0fs", node_id, exc, attempt, retries, retry_wait,
+                    )
+                    if attempt < retries:
+                        await asyncio.sleep(retry_wait)
+            raise PNetLabClientError(
+                f"Console for node {node_id} was unavailable after {retries} attempts "
+                f"(single-connection — close any open browser console tab for it, or "
+                f"reload the node for a fresh console). Last: {last}"
+            )
 
     async def read_console(
         self,
@@ -786,51 +906,53 @@ class PNetLabClient:
         Doing type-then-read in one tunnel session avoids the single-connection
         contention of ``send_console`` followed by a separate read. Node must be
         running; close any open browser console tab first.
+
+        Also serialized by :meth:`_node_lock` against other console/mouse calls
+        to this node from this process.
         """
         await self._ensure_lab(lab_path)
-        ws = await self._open_console_ws(node_id)
-        screen = GuacScreen(1024, 768)
-        leftover = ""
+        async with self._node_lock(node_id):
+            ws = await self._open_console_ws(node_id)
+            screen = GuacScreen(1024, 768)
+            leftover = ""
 
-        async def _pump() -> None:
-            nonlocal leftover
+            async def _pump() -> None:
+                nonlocal leftover
+                try:
+                    async for msg in ws:
+                        m = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
+                        instrs, leftover = parse_instructions(leftover + m)
+                        for instr in instrs:
+                            if instr and instr[0] == "sync":
+                                await ws.send(_guac_instr(*instr))
+                            screen.handle(instr)
+                except Exception:
+                    pass
+
+            async def _type(line: str) -> None:
+                for ch in line:
+                    await ws.send(_guac_instr("key", ord(ch), 1))
+                    await ws.send(_guac_instr("key", ord(ch), 0))
+                    await asyncio.sleep(0.02)
+                await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
+                await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
+
+            reader = asyncio.create_task(_pump())
             try:
-                async for msg in ws:
-                    m = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
-                    instrs, leftover = parse_instructions(leftover + m)
-                    for instr in instrs:
-                        if instr and instr[0] == "sync":
-                            await ws.send(_guac_instr(*instr))
-                        screen.handle(instr)
-            except Exception:
-                pass
-
-        async def _type(line: str) -> None:
-            for ch in line:
-                await ws.send(_guac_instr("key", ord(ch), 1))
-                await ws.send(_guac_instr("key", ord(ch), 0))
-                await asyncio.sleep(0.02)
-            await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
-            await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
-
-        reader = asyncio.create_task(_pump())
-        try:
-            await asyncio.sleep(settle)  # let guacd replay the current screen
-            if commands:
-                for line in commands:
-                    await _type(line)
-                    await asyncio.sleep(per_line)
-            else:
-                # nudge so a fresh prompt is drawn even on an idle console
-                await _type("")
-            await asyncio.sleep(capture)  # collect the resulting draws
-        finally:
-            reader.cancel()
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        return screen.png()
+                await asyncio.sleep(settle)  # let guacd replay the current screen
+                if commands:
+                    for line in commands:
+                        await _type(line)
+                        await asyncio.sleep(per_line)
+                else:
+                    # nudge so a fresh prompt is drawn even on an idle console
+                    await _type("")
+                await asyncio.sleep(capture)  # collect the resulting draws
+            finally:
+                reader.cancel()
+                with contextlib.suppress(Exception):
+                    await ws.close()
+            return screen.png()
 
     # --- lab management (Laravel /store admin API) -------------------------
 
@@ -1101,18 +1223,14 @@ class PNetLabClient:
         stopped: list[Any] = []
         for s in sessions:
             sid = s.get("session_id")
-            try:
+            with contextlib.suppress(PNetLabClientError):
                 await self._api_post(
                     "/api/labs/session/factory/stopNodes", {"lab_session": sid}
                 )
-            except PNetLabClientError:
-                pass
-            try:
+            with contextlib.suppress(PNetLabClientError):
                 await self._api_post(
                     "/api/labs/session/factory/destroy", {"lab_session": sid}
                 )
-            except PNetLabClientError:
-                pass
             stopped.append(sid)
         self._current_lab = None
         return {"lab_path": path, "stopped_sessions": stopped}
