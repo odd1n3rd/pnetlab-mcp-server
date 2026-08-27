@@ -18,6 +18,7 @@ ENV/
 .env
 *.env
 !.env.example
+CREDENTIALS.md
 
 # Tooling caches
 .pytest_cache/
