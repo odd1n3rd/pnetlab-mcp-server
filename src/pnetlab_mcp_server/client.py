@@ -47,7 +47,51 @@ from .guac_screen import GuacScreen, parse_instructions
 logger = logging.getLogger(__name__)
 
 _ENTER_KEYSYM = 65293  # X11 keysym for Return
+_SHIFT_L_KEYSYM = 0xFFE1
 _MOUSE_BUTTON_MASK = {"left": 1, "middle": 2, "right": 4}  # Guacamole mouse button bits
+
+# Characters that need Shift on a standard US keyboard, mapped to their
+# unshifted base key. Only used when shift_wrap=True (see _send_char) —
+# for VNC-backed consoles (QEMU GUI nodes), guacd forwards the X11 keysym
+# to the VNC server pretty much as-is, and QEMU's built-in VNC server has
+# a hardcoded, incomplete keysym->scancode table that's known to drop
+# 'extended' symbol keysyms outside plain unshifted ASCII — '@' (X11
+# keysym 0x40 'at') is the textbook case. Sending Shift-down + base-key +
+# Shift-up instead only needs Shift_L and a plain digit/letter keysym,
+# both of which are always present in that table.
+#
+# For telnet/SSH-backed terminal consoles (IOL, dynamips, docker), guacd's
+# OWN terminal emulator maps an incoming X11 keysym straight to a Latin-1
+# character for the pty — it does NOT track modifier state the way a VNC
+# server does. Shift-wrapping there is actively wrong: verified against a
+# live IOL console that Shift-down + '2' + Shift-up is inserted as a bare
+# '2', silently dropping the '@' — the raw 'at' keysym must be sent
+# directly instead, which this same terminal emulator already handles
+# correctly (Latin-1 keysyms 0x20-0xFF map 1:1 to their codepoint).
+_SHIFTED_TO_BASE = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "-", "+": "=",
+    "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'",
+    "<": ",", ">": ".", "?": "/", "~": "`",
+}
+
+
+async def _send_char(ws, ch: str, *, shift_wrap: bool) -> None:
+    """Send one character to a Guacamole tunnel as a key down/up pair.
+
+    ``shift_wrap`` must be true only for VNC-backed consoles — see
+    ``_SHIFTED_TO_BASE`` for why telnet-backed terminal consoles need the
+    opposite handling.
+    """
+    base = _SHIFTED_TO_BASE.get(ch) if shift_wrap else None
+    if base is not None:
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 1))
+        await ws.send(_guac_instr("key", ord(base), 1))
+        await ws.send(_guac_instr("key", ord(base), 0))
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
+    else:
+        await ws.send(_guac_instr("key", ord(ch), 1))
+        await ws.send(_guac_instr("key", ord(ch), 0))
 
 try:
     from websockets.exceptions import ConnectionClosed as _ConnectionClosed
@@ -683,8 +727,23 @@ class PNetLabClient:
             max_size=None,
         )
 
+    async def _console_shift_wrap(self, lab_path: str, node_id: int) -> bool:
+        """True if this node's console is VNC-backed (needs Shift-wrapping).
+
+        See ``_SHIFTED_TO_BASE`` for why VNC (QEMU GUI nodes) and telnet
+        (IOL/dynamips/docker terminal nodes) need opposite handling. Falls
+        back to False (telnet-style, the more common node type in a typical
+        lab) if the node's console field can't be read.
+        """
+        try:
+            node = await self.get_node(lab_path, node_id)
+            return str(node.get("console", "")).strip().lower() == "vnc"
+        except Exception:
+            return False
+
     async def _send_console_once(
-        self, node_id: int, commands: list[str], settle: float, per_line: float
+        self, node_id: int, commands: list[str], settle: float, per_line: float,
+        *, shift_wrap: bool,
     ) -> None:
         """Single console attempt: open the tunnel, echo sync, type the lines.
 
@@ -709,8 +768,7 @@ class PNetLabClient:
             await asyncio.sleep(settle)  # let the console settle / draw its prompt
             for line in commands:
                 for ch in line:
-                    await ws.send(_guac_instr("key", ord(ch), 1))
-                    await ws.send(_guac_instr("key", ord(ch), 0))
+                    await _send_char(ws, ch, shift_wrap=shift_wrap)
                     await asyncio.sleep(0.02)
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
@@ -750,11 +808,14 @@ class PNetLabClient:
         of contesting the single server-side connection with each other.
         """
         await self._ensure_lab(lab_path)
+        shift_wrap = await self._console_shift_wrap(lab_path, node_id)
         async with self._node_lock(node_id):
             last: Exception | None = None
             for attempt in range(1, max(1, retries) + 1):
                 try:
-                    await self._send_console_once(node_id, commands, settle, per_line)
+                    await self._send_console_once(
+                        node_id, commands, settle, per_line, shift_wrap=shift_wrap
+                    )
                     return {"node_id": node_id, "lines_sent": len(commands), "attempts": attempt}
                 except _WS_CLOSED_EXC as exc:  # console contested — back off and retry
                     last = exc
@@ -931,6 +992,7 @@ class PNetLabClient:
         to this node from this process.
         """
         await self._ensure_lab(lab_path)
+        shift_wrap = await self._console_shift_wrap(lab_path, node_id)
         async with self._node_lock(node_id):
             ws = await self._open_console_ws(node_id)
             screen = GuacScreen(1024, 768)
@@ -951,8 +1013,7 @@ class PNetLabClient:
 
             async def _type(line: str) -> None:
                 for ch in line:
-                    await ws.send(_guac_instr("key", ord(ch), 1))
-                    await ws.send(_guac_instr("key", ord(ch), 0))
+                    await _send_char(ws, ch, shift_wrap=shift_wrap)
                     await asyncio.sleep(0.02)
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
