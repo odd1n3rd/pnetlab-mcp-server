@@ -45,6 +45,7 @@ from .guac_screen import GuacScreen, parse_instructions
 logger = logging.getLogger(__name__)
 
 _ENTER_KEYSYM = 65293  # X11 keysym for Return
+_MOUSE_BUTTON_MASK = {"left": 1, "middle": 2, "right": 4}  # Guacamole mouse button bits
 
 
 def _guac_instr(*elements: Any) -> str:
@@ -616,6 +617,146 @@ class PNetLabClient:
                 logger.info(
                     "Console for node %s closed (%s); attempt %d/%d, retrying in %.0fs",
                     node_id, exc, attempt, retries, retry_wait,
+                )
+                if attempt < retries:
+                    await asyncio.sleep(retry_wait)
+        raise PNetLabClientError(
+            f"Console for node {node_id} was unavailable after {retries} attempts "
+            f"(single-connection — close any open browser console tab for it, or "
+            f"reload the node for a fresh console). Last: {last}"
+        )
+
+    async def _send_mouse_once(
+        self,
+        node_id: int,
+        x: int,
+        y: int,
+        button: str | None,
+        clicks: int,
+        scroll: int,
+        *,
+        capture: bool,
+        capture_wait: float,
+    ) -> bytes | None:
+        """Single mouse attempt: open the tunnel, move, click, and/or scroll.
+
+        Mirrors :meth:`_send_console_once` but emits Guacamole ``mouse``
+        instructions (``mouse,x,y,button_mask``) instead of ``key`` pairs. A
+        click is a button-down mask immediately followed by a button-up
+        (mask 0), same down/up shape as keyboard keys. Scrolling reuses the
+        wheel bits (8=up, 16=down) the same way.
+
+        When ``capture`` is set, the incoming draw instructions are also fed
+        into a :class:`GuacScreen` (same trick as :meth:`read_console`'s
+        type-then-capture) so the resulting frame can be returned as PNG —
+        one tunnel session for both the action and its verification, instead
+        of a second call re-opening a single-connection console.
+        """
+        ws = await self._open_console_ws(node_id)
+        screen = GuacScreen(1024, 768) if capture else None
+        leftover = ""
+
+        async def _pump() -> None:
+            nonlocal leftover
+            try:
+                async for msg in ws:
+                    m = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
+                    if screen is not None:
+                        instrs, leftover = parse_instructions(leftover + m)
+                        for instr in instrs:
+                            if instr and instr[0] == "sync":
+                                await ws.send(_guac_instr(*instr))
+                            screen.handle(instr)
+                    else:
+                        for part in m.split(";"):
+                            if part.startswith("4.sync,"):
+                                await ws.send(part + ";")
+            except Exception:
+                pass
+
+        reader = asyncio.create_task(_pump())
+        try:
+            await asyncio.sleep(0.3)  # let the console settle
+            await ws.send(_guac_instr("mouse", x, y, 0))  # move cursor into place
+            await asyncio.sleep(0.05)
+            if button:
+                mask = _MOUSE_BUTTON_MASK.get(button, _MOUSE_BUTTON_MASK["left"])
+                for _ in range(max(1, clicks)):
+                    await ws.send(_guac_instr("mouse", x, y, mask))
+                    await asyncio.sleep(0.06)
+                    await ws.send(_guac_instr("mouse", x, y, 0))
+                    await asyncio.sleep(0.12)
+            if scroll:
+                mask = 8 if scroll > 0 else 16
+                for _ in range(abs(scroll)):
+                    await ws.send(_guac_instr("mouse", x, y, mask))
+                    await asyncio.sleep(0.03)
+                    await ws.send(_guac_instr("mouse", x, y, 0))
+                    await asyncio.sleep(0.03)
+            await asyncio.sleep(capture_wait if capture else 0.8)  # let the redraw settle
+        finally:
+            reader.cancel()
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        return screen.png() if screen is not None else None
+
+    async def send_mouse(
+        self,
+        lab_path: str,
+        node_id: int,
+        x: int,
+        y: int,
+        button: str | None = "left",
+        clicks: int = 1,
+        scroll: int = 0,
+        *,
+        capture: bool = True,
+        capture_wait: float = 1.0,
+        retries: int = 3,
+        retry_wait: float = 8.0,
+    ) -> tuple[dict[str, Any], bytes | None]:
+        """Move the mouse and optionally click/scroll on a node's LIVE console.
+
+        ``button`` is ``"left"``/``"middle"``/``"right"``, or ``None``/``""`` to
+        just move the cursor without clicking. ``clicks`` repeats the click
+        (2 for a double-click). ``scroll`` is wheel notches: positive scrolls
+        up, negative scrolls down. Coordinates are pixels in the console's
+        1024x768 framebuffer, matching what :meth:`read_console` returns.
+
+        When ``capture`` is true (default), the resulting frame is captured
+        in the same tunnel session and returned as the second tuple element
+        — act and verify in one round trip, mirroring how :meth:`read_console`
+        combines typing and capture. Pass ``capture=False`` to skip this and
+        get a faster, ack-only call.
+
+        Same single-connection contention as :meth:`send_console` — retries
+        with backoff if guacd closes the tunnel (1000/797).
+        """
+        await self._ensure_lab(lab_path)
+        try:
+            from websockets.exceptions import ConnectionClosed as closed
+        except ImportError:
+            closed = ()  # _open_console_ws will raise a clear PNetLabClientError
+
+        last: Exception | None = None
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                png = await self._send_mouse_once(
+                    node_id, x, y, button or None, clicks, scroll,
+                    capture=capture, capture_wait=capture_wait,
+                )
+                info = {
+                    "node_id": node_id, "x": x, "y": y, "button": button,
+                    "clicks": clicks, "scroll": scroll, "attempts": attempt,
+                }
+                return info, png
+            except closed as exc:  # console contested — back off and retry
+                last = exc
+                logger.info(
+                    "Console for node %s closed (%s) during mouse action; attempt %d/%d, "
+                    "retrying in %.0fs", node_id, exc, attempt, retries, retry_wait,
                 )
                 if attempt < retries:
                     await asyncio.sleep(retry_wait)

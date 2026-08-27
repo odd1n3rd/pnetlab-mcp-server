@@ -415,6 +415,47 @@ async def read_console(lab_path: str, node_id: int, commands: list[str] | None =
 
 
 @mcp.tool(
+    name="mouse_click",
+    description=(
+        "Move the mouse and optionally click/scroll on a node's LIVE console via "
+        "the Guacamole tunnel — for GUI nodes (Windows/Linux desktops) where "
+        "send_console's keyboard-only input can't reach a button or icon. "
+        "Coordinates are pixels in the console's 1024x768 framebuffer — call "
+        "read_console first to get a screenshot and find where to click. "
+        "button is 'left'/'middle'/'right' (pass None/'' to just move the cursor "
+        "without clicking); clicks=2 for a double-click. scroll is wheel notches: "
+        "positive scrolls up, negative scrolls down. Node must be running; close "
+        "any open browser console tab for it first (one connection allowed). "
+        "By default (capture=True) this captures the resulting screen in the SAME "
+        "tunnel session and returns it as a PNG — act and verify in one call, no "
+        "separate read_console needed. Pass capture=False for a faster, ack-only "
+        "call when you don't need to see the result."
+    ),
+)
+async def mouse_click(
+    lab_path: str,
+    node_id: int,
+    x: int,
+    y: int,
+    button: str | None = "left",
+    clicks: int = 1,
+    scroll: int = 0,
+    capture: bool = True,
+):
+    client = _get_client()
+    try:
+        res, png = await client.send_mouse(
+            lab_path, node_id, x, y, button=button, clicks=clicks, scroll=scroll,
+            capture=capture,
+        )
+        if png is not None:
+            return Image(data=png, format="png")
+        return f"Mouse action sent to node {node_id} at ({x},{y}).\n{_fmt(res)}"
+    except Exception as exc:
+        return f"Error sending mouse action: {exc}"
+
+
+@mcp.tool(
     name="connect_nodes",
     description=(
         "Create a point-to-point link between two node interfaces. "
