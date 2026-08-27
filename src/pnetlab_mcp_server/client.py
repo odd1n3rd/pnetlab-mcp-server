@@ -417,6 +417,26 @@ class PNetLabClient:
             }
         return result
 
+    async def rename_node(self, lab_path: str, node_id: int, name: str) -> Any:
+        """Rename a node in place, safely — even after it has links wired up.
+
+        PNETLab's ``nodes/edit`` endpoint (``Node::editParams`` server-side)
+        applies each field independently via ``isset($p[<field>])`` — a field
+        absent from the payload is left untouched. The one destructive field
+        is ``ethernet``: if present AND different from the node's current
+        count, the server rebuilds its interface array, which drops any
+        interface index beyond the new (smaller) count and severs its link.
+        Sending ONLY ``id`` and ``name`` — never ``ethernet``, ``serial``, or
+        any other field — guarantees that branch is never reached, so this is
+        safe to call regardless of existing wiring. (Verified against the
+        upstream server source: github.com/pnetlab/pnetlab_main
+        devices/device.php's editParams/createEthernets.)
+        """
+        await self._ensure_lab(lab_path)
+        return await self._api_post(
+            "/api/labs/session/nodes/edit", {"id": node_id, "name": name}
+        )
+
     async def _poll_node_status(
         self, lab_path: str, node_id: int, target: int, timeout: float, interval: float
     ) -> int:

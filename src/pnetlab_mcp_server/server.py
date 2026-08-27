@@ -234,6 +234,26 @@ async def add_node(
 
 
 @mcp.tool(
+    name="rename_node",
+    description=(
+        "Rename a node's display name. Safe to call even after the node has "
+        "links wired up — unlike a naive nodes/edit call, this sends ONLY the "
+        "id and new name (verified against PNETLab's own server source: a "
+        "field absent from the edit payload is left untouched server-side, and "
+        "the only field that can drop interface bindings — ethernet — is never "
+        "included). Use find_node or get_lab to look up the node_id first."
+    ),
+)
+async def rename_node(lab_path: str, node_id: int, name: str) -> str:
+    client = _get_client()
+    try:
+        res = await client.rename_node(lab_path, node_id, name)
+        return f"Node {node_id} renamed to '{name}'.\n{_fmt(res)}"
+    except PNetLabClientError as exc:
+        return f"Error renaming node {node_id}: {exc}"
+
+
+@mcp.tool(
     name="start_node",
     description=(
         "Start a single node in a lab. Pass wait=True to block until the node "
