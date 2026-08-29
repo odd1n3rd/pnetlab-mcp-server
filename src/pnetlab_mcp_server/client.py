@@ -937,6 +937,7 @@ class PNetLabClient:
         *,
         capture: bool,
         capture_wait: float,
+        hi_res: bool = False,
     ) -> bytes | None:
         """Single mouse attempt: open the tunnel, move, click, and/or scroll.
 
@@ -1008,7 +1009,7 @@ class PNetLabClient:
             reader.cancel()
             with contextlib.suppress(Exception):
                 await ws.close()
-        return screen.png(size=_LOGICAL_SIZE) if screen is not None else None
+        return screen.png(size=_REAL_SIZE if hi_res else _LOGICAL_SIZE) if screen is not None else None
 
     async def send_mouse(
         self,
@@ -1022,6 +1023,7 @@ class PNetLabClient:
         *,
         capture: bool = True,
         capture_wait: float = 1.0,
+        hi_res: bool = False,
         retries: int = 3,
         retry_wait: float = 8.0,
     ) -> tuple[dict[str, Any], bytes | None]:
@@ -1033,7 +1035,8 @@ class PNetLabClient:
         up, negative scrolls down. Coordinates are pixels in the 800x600
         logical framebuffer — matching what :meth:`read_console` and this
         call's own capture return — scaled up to the real tunnel resolution
-        internally.
+        internally. ``hi_res`` returns the capture at the full 1024x768
+        instead (click coordinates are unaffected either way).
 
         When ``capture`` is true (default), the resulting frame is captured
         in the same tunnel session and returned as the second tuple element
@@ -1053,7 +1056,7 @@ class PNetLabClient:
                 try:
                     png = await self._send_mouse_once(
                         node_id, x, y, button or None, clicks, scroll,
-                        capture=capture, capture_wait=capture_wait,
+                        capture=capture, capture_wait=capture_wait, hi_res=hi_res,
                     )
                     info = {
                         "node_id": node_id, "x": x, "y": y, "button": button,
@@ -1076,7 +1079,7 @@ class PNetLabClient:
 
     async def _run_gui_batch_once(
         self, node_id: int, steps: list[dict[str, Any]], *,
-        settle: float, capture_wait: float, shift_wrap: bool,
+        settle: float, capture_wait: float, shift_wrap: bool, hi_res: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         """Single batch attempt: one tunnel, N actions, one screenshot at the end.
 
@@ -1192,7 +1195,7 @@ class PNetLabClient:
             "node_id": node_id, "steps_total": len(steps), "steps_run": steps_run,
             "error": error, "failed_step": failed_step if error else None,
         }
-        return info, screen.png(size=_LOGICAL_SIZE)
+        return info, screen.png(size=_REAL_SIZE if hi_res else _LOGICAL_SIZE)
 
     async def run_gui_batch(
         self,
@@ -1202,6 +1205,7 @@ class PNetLabClient:
         *,
         settle: float = 1.0,
         capture_wait: float = 1.0,
+        hi_res: bool = False,
         retries: int = 3,
         retry_wait: float = 8.0,
     ) -> tuple[dict[str, Any], bytes]:
@@ -1214,7 +1218,9 @@ class PNetLabClient:
         :meth:`send_mouse`/:meth:`send_console`. Returns one screenshot after
         the last step (or after whichever step failed), instead of the
         per-step screenshot a hand-rolled click/check/type/check/save/check
-        sequence would cost.
+        sequence would cost. ``hi_res`` returns that final screenshot at the
+        full 1024x768 instead of 800x600 — for a batch whose last step is the
+        state you actually want to keep (e.g. a completed form, for a report).
 
         Use this for a multi-field GUI form; use ``send_mouse``/``send_console``
         directly for a single action where you need to inspect the result
@@ -1228,7 +1234,7 @@ class PNetLabClient:
                 try:
                     info, png = await self._run_gui_batch_once(
                         node_id, steps, settle=settle, capture_wait=capture_wait,
-                        shift_wrap=shift_wrap,
+                        shift_wrap=shift_wrap, hi_res=hi_res,
                     )
                     info["attempts"] = attempt
                     return info, png
@@ -1328,6 +1334,7 @@ class PNetLabClient:
         settle: float = 2.5,
         per_line: float = 0.7,
         capture: float = 3.0,
+        hi_res: bool = False,
     ) -> bytes:
         """Capture a node's LIVE console as a PNG screenshot (the read side).
 
@@ -1339,6 +1346,10 @@ class PNetLabClient:
         Doing type-then-read in one tunnel session avoids the single-connection
         contention of ``send_console`` followed by a separate read. Node must be
         running; close any open browser console tab first.
+
+        ``hi_res`` returns the full 1024x768 capture instead of the default
+        800x600 — for the one screenshot you're keeping (a report figure, a
+        detail you need to zoom into), not the routine "did that work" check.
 
         Also serialized by :meth:`_node_lock` against other console/mouse calls
         to this node from this process.
@@ -1395,7 +1406,7 @@ class PNetLabClient:
                 reader.cancel()
                 with contextlib.suppress(Exception):
                     await ws.close()
-            return screen.png(size=_LOGICAL_SIZE)
+            return screen.png(size=_REAL_SIZE if hi_res else _LOGICAL_SIZE)
 
     # --- lab management (Laravel /store admin API) -------------------------
 

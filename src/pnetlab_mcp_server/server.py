@@ -477,13 +477,19 @@ async def send_console(
         "Optionally pass 'commands' (list of lines) to type first, then it captures "
         "the output — do type+read in ONE call to avoid console contention. Node "
         "must be running; close any open browser console tab for it. Great for "
-        "verifying 'show' commands, ping results, and boot state."
+        "verifying 'show' commands, ping results, and boot state. Screenshots are "
+        "800x600 by default — cheap for routine checks. Pass hi_res=true for a "
+        "shot you're actually keeping (a report figure, fine print you need to "
+        "zoom into): full 1024x768, same call otherwise. Don't default to "
+        "hi_res for every call — that defeats the point."
     ),
 )
-async def read_console(lab_path: str, node_id: int, commands: list[str] | None = None):
+async def read_console(
+    lab_path: str, node_id: int, commands: list[str] | None = None, hi_res: bool = False
+):
     client = _get_client()
     try:
-        png = await client.read_console(lab_path, node_id, commands or [])
+        png = await client.read_console(lab_path, node_id, commands or [], hi_res=hi_res)
         return Image(data=png, format="png")
     except Exception as exc:
         return f"Error reading console: {exc}"
@@ -506,7 +512,9 @@ async def read_console(lab_path: str, node_id: int, commands: list[str] | None =
         "By default (capture=True) this captures the resulting screen in the SAME "
         "tunnel session and returns it as a PNG — act and verify in one call, no "
         "separate read_console needed. Pass capture=False for a faster, ack-only "
-        "call when you don't need to see the result."
+        "call when you don't need to see the result. That capture is 800x600 by "
+        "default; pass hi_res=true for the one you're keeping (report figure) — "
+        "full 1024x768, click coordinates unaffected either way."
     ),
 )
 async def mouse_click(
@@ -518,12 +526,13 @@ async def mouse_click(
     clicks: int = 1,
     scroll: int = 0,
     capture: bool = True,
+    hi_res: bool = False,
 ):
     client = _get_client()
     try:
         res, png = await client.send_mouse(
             lab_path, node_id, x, y, button=button, clicks=clicks, scroll=scroll,
-            capture=capture,
+            capture=capture, hi_res=hi_res,
         )
         if png is not None:
             return Image(data=png, format="png")
@@ -552,13 +561,18 @@ async def mouse_click(
         "screenshot of the failure state plus which step number failed. For a "
         "single click or type where you need to see the result before deciding "
         "the next action, use mouse_click/send_console/read_console instead — "
-        "gui_batch trades that mid-sequence visibility for fewer round trips."
+        "gui_batch trades that mid-sequence visibility for fewer round trips. "
+        "The final screenshot is 800x600 by default; pass hi_res=true when this "
+        "batch's last step leaves the state you actually want to keep (e.g. a "
+        "completed form for a report) — full 1024x768, no other change."
     ),
 )
-async def gui_batch(lab_path: str, node_id: int, steps: list[dict[str, Any]]):
+async def gui_batch(
+    lab_path: str, node_id: int, steps: list[dict[str, Any]], hi_res: bool = False
+):
     client = _get_client()
     try:
-        info, png = await client.run_gui_batch(lab_path, node_id, steps)
+        info, png = await client.run_gui_batch(lab_path, node_id, steps, hi_res=hi_res)
         if info.get("error"):
             return [
                 f"gui_batch stopped at step {info['failed_step']}/{info['steps_total']}: "
