@@ -42,6 +42,6 @@ class AddNodeInput(BaseModel):
     left: int = Field(default=100, description="Canvas X position")
     top: int = Field(default=200, description="Canvas Y position")
     config: str = Field(
-        default="1", description="Startup-config: '1'=enabled (loads on boot), '0'=none"
+        default="0", description="Startup-config: '1'=enabled (loads on boot, IOL only), '0'=none"
     )
     delay: int = Field(default=0, description="Boot delay in seconds")

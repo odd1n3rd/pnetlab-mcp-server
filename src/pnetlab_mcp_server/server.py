@@ -200,8 +200,9 @@ async def list_images() -> str:
         "Add a node to a lab. Common templates: 'vpcs' (type vpcs), "
         "'i86bi_linux_l3' Cisco IOL router / 'i86bi_linux_l2' IOL switch (type iol), "
         "'c3725' etc. (type dynamips). Use list_images for what's installed. "
-        "Nodes are created with startup-config ENABLED so push_config loads on boot. "
-        "Note: VPCS ignores startup-config — set its IP on the live console."
+        "For IOL nodes pass config='1' to enable startup-config so push_config "
+        "loads on boot (default '0'). QEMU/VPCS nodes ignore startup-config — "
+        "configure them on the live console."
     ),
 )
 async def add_node(
@@ -218,7 +219,7 @@ async def add_node(
     console: str = "telnet",
     left: int = 100,
     top: int = 200,
-    config: str = "1",
+    config: str = "0",
     delay: int = 0,
 ) -> str:
     client = _get_client()

@@ -47,7 +47,42 @@ from .guac_screen import GuacScreen, parse_instructions
 logger = logging.getLogger(__name__)
 
 _ENTER_KEYSYM = 65293  # X11 keysym for Return
+_SHIFT_L_KEYSYM = 65505  # X11 keysym for Shift_L
 _MOUSE_BUTTON_MASK = {"left": 1, "middle": 2, "right": 4}  # Guacamole mouse button bits
+
+# US-layout characters that require Shift. guacd/VNC does not auto-apply Shift for
+# these punctuation keysyms (unlike letters), so an un-shifted "@" lands as "2",
+# "_" as "-", etc. We wrap each of these in an explicit Shift_L press/release.
+_SHIFTED_CHARS = set('~!@#$%^&*()_+{}|:"<>?')
+
+
+async def _type_char(ws, ch: str) -> None:
+    """Send one character as a Guacamole key-down/up pair, holding Shift if needed.
+
+    The Shift_L is always released again with a short settle, and never left
+    pressed across characters — a dropped release once turned every following
+    letter uppercase.
+    """
+    ks = ord(ch)
+    shift = ch in _SHIFTED_CHARS
+    # Always clear a stray Shift first: on a laggy console a single dropped
+    # release used to leave Shift latched, turning every following character
+    # shifted ("_" -> "-", letters -> UPPER). An extra key-up is a harmless
+    # no-op when Shift is already released.
+    await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
+    if shift:
+        await asyncio.sleep(0.03)
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 1))
+        await asyncio.sleep(0.03)
+    await ws.send(_guac_instr("key", ks, 1))
+    await asyncio.sleep(0.015)
+    await ws.send(_guac_instr("key", ks, 0))
+    if shift:
+        await asyncio.sleep(0.03)
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
+        await asyncio.sleep(0.02)
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))  # belt & braces
+        await asyncio.sleep(0.02)
 
 try:
     from websockets.exceptions import ConnectionClosed as _ConnectionClosed
@@ -373,31 +408,55 @@ class PNetLabClient:
     async def add_node(self, lab_path: str, node: Any) -> Any:
         """Add a node.  ``node`` is an AddNodeInput; we build the PNETLab body from it.
 
-        Nodes are created with ``config=1`` (startup-config enabled) so configs
-        can be pushed later without a link-destroying ``nodes/edit``.
+        The body starts from the template's own option defaults (fetched live) and
+        the caller's fields are layered on top.  PNETLab 6.x needs the full
+        ``qemu_*``/``console`` set present or the node is created but cannot launch
+        (``nodes/start`` returns success yet the node stays stopped); it also 500s
+        on a ``serial`` key for QEMU nodes and on ``config_script: "embedded"``.
         """
         await self._ensure_lab(lab_path)
-        body: dict[str, Any] = {
-            "type": node.node_type,
+
+        # Live template defaults (qemu_options, qemu_arch, console, ...).
+        defaults: dict[str, Any] = {}
+        try:
+            raw = await self._api_get(f"/api/list/templates/{node.template}")
+            opts = raw.get("options", {}) if isinstance(raw, dict) else {}
+            for key, val in opts.items():
+                defaults[key] = (
+                    val.get("value") if isinstance(val, dict) and "value" in val else val
+                )
+        except PNetLabClientError:
+            pass
+
+        body: dict[str, Any] = dict(defaults)
+        body.update({
+            "type": node.node_type or defaults.get("type", "qemu"),
             "template": node.template,
             "name": node.name or node.template.upper(),
-            "icon": getattr(node, "icon", "") or "Router.png",
-            "image": node.image,
+            "image": node.image or defaults.get("image", ""),
             "ram": node.ram,
             "cpu": node.cpu,
             "cpulimit": 1,
             "ethernet": node.ethernet,
-            "serial": node.serial,
-            "config": str(getattr(node, "config", "1") or "1"),
-            "config_script": "embedded",
+            "config": str(getattr(node, "config", "0") or "0"),
             "delay": node.delay,
             "left": str(node.left),
             "top": str(node.top),
-        }
+        })
+        if getattr(node, "icon", ""):
+            body["icon"] = node.icon
+
+        # ``serial`` only makes sense for IOL/dynamips; a QEMU add 500s with it.
+        body.pop("serial", None)
+        if node.node_type in ("iol", "dynamips"):
+            body["serial"] = node.serial
         if node.node_type == "iol":
             body["nvram"] = getattr(node, "nvram", 1024)
-        if not node.image:
-            body.pop("image")
+            body["config_script"] = (
+                "embedded" if body["config"] == "1" else defaults.get("config_script", "")
+            )
+        if not body.get("image"):
+            body.pop("image", None)
         result = await self._api_post("/api/labs/session/nodes/add", body)
         # PNETLab echoes the whole topology on add; return only the new node
         # (highest id) as a compact summary instead of the full dump.
@@ -708,10 +767,11 @@ class PNetLabClient:
         try:
             await asyncio.sleep(settle)  # let the console settle / draw its prompt
             for line in commands:
+                await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))  # clear any stuck Shift
                 for ch in line:
-                    await ws.send(_guac_instr("key", ord(ch), 1))
-                    await ws.send(_guac_instr("key", ord(ch), 0))
+                    await _type_char(ws, ch)
                     await asyncio.sleep(0.02)
+                await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
                 await asyncio.sleep(per_line)
@@ -950,10 +1010,11 @@ class PNetLabClient:
                     pass
 
             async def _type(line: str) -> None:
+                await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))  # clear any stuck Shift
                 for ch in line:
-                    await ws.send(_guac_instr("key", ord(ch), 1))
-                    await ws.send(_guac_instr("key", ord(ch), 0))
+                    await _type_char(ws, ch)
                     await asyncio.sleep(0.02)
+                await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
 
