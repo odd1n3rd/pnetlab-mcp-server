@@ -447,13 +447,20 @@ async def export_config(lab_path: str, node_id: int = 0) -> str:
         "'interface e0/0.10','ip address 10.1.10.1 255.255.255.0','end','write memory']. "
         "For VPCS: ['ip 10.1.10.10/24 10.1.10.1','save']. This is write-only (no "
         "output is read back) — verify with export_config/get_node_config. Close any "
-        "open browser console tab for the node first (one connection allowed)."
+        "open browser console tab for the node first (one connection allowed). "
+        "On a GUI console (Windows/Linux desktop), pass press_enter=False to avoid "
+        "submitting a form prematurely — e.g. a login screen: use one line like "
+        "'myuser\\tmypassword' (the embedded \\t moves focus to the next field) "
+        "instead of Enter-per-field, then a separate mouse_click or a final call "
+        "with press_enter=True (the default) to actually submit."
     ),
 )
-async def send_console(lab_path: str, node_id: int, commands: list[str]) -> str:
+async def send_console(
+    lab_path: str, node_id: int, commands: list[str], press_enter: bool = True
+) -> str:
     client = _get_client()
     try:
-        res = await client.send_console(lab_path, node_id, commands)
+        res = await client.send_console(lab_path, node_id, commands, press_enter=press_enter)
         return (
             f"Sent {res['lines_sent']} line(s) to node {node_id} console. "
             f"Verify with export_config/get_node_config."
@@ -488,8 +495,10 @@ async def read_console(lab_path: str, node_id: int, commands: list[str] | None =
         "Move the mouse and optionally click/scroll on a node's LIVE console via "
         "the Guacamole tunnel — for GUI nodes (Windows/Linux desktops) where "
         "send_console's keyboard-only input can't reach a button or icon. "
-        "Coordinates are pixels in the console's 1024x768 framebuffer — call "
-        "read_console first to get a screenshot and find where to click. "
+        "Coordinates are pixels in the console's 800x600 screenshot — call "
+        "read_console first to get a screenshot and find where to click. For a "
+        "multi-step form (click field, type, click Save, ...), prefer gui_batch "
+        "instead — one screenshot for the whole sequence instead of one per step. "
         "button is 'left'/'middle'/'right' (pass None/'' to just move the cursor "
         "without clicking); clicks=2 for a double-click. scroll is wheel notches: "
         "positive scrolls up, negative scrolls down. Node must be running; close "
@@ -521,6 +530,66 @@ async def mouse_click(
         return f"Mouse action sent to node {node_id} at ({x},{y}).\n{_fmt(res)}"
     except Exception as exc:
         return f"Error sending mouse action: {exc}"
+
+
+@mcp.tool(
+    name="gui_batch",
+    description=(
+        "Run a sequence of click/type/scroll/wait steps on a node's LIVE console "
+        "in ONE tunnel session, returning a SINGLE screenshot at the end — for "
+        "filling a multi-field GUI form (e.g. pfSense's Web GUI in a Kali "
+        "browser) without paying for a screenshot after every field. Steps: "
+        "{\"click\": {\"x\",\"y\",\"button\"?,\"clicks\"?}}, "
+        "{\"type\": {\"commands\": [...], \"press_enter\"?}} (same rules as "
+        "send_console — \\t moves focus, \\b backspaces, press_enter defaults "
+        "true), {\"scroll\": {\"x\",\"y\",\"amount\"}} (+up/-down), or "
+        "{\"wait_ms\": N}. Coordinates are the same 800x600 space as "
+        "read_console/mouse_click. Example — click a field, clear it, type, tab "
+        "to the next, save: [{\"click\":{\"x\":400,\"y\":300}}, "
+        "{\"type\":{\"commands\":[\"\\b\\b\\b\\b\\bnew-value\\tnext-value\"], "
+        "\"press_enter\":false}}, {\"click\":{\"x\":600,\"y\":500}}]. "
+        "If a step fails, remaining steps are skipped but you still get a "
+        "screenshot of the failure state plus which step number failed. For a "
+        "single click or type where you need to see the result before deciding "
+        "the next action, use mouse_click/send_console/read_console instead — "
+        "gui_batch trades that mid-sequence visibility for fewer round trips."
+    ),
+)
+async def gui_batch(lab_path: str, node_id: int, steps: list[dict[str, Any]]):
+    client = _get_client()
+    try:
+        info, png = await client.run_gui_batch(lab_path, node_id, steps)
+        if info.get("error"):
+            return [
+                f"gui_batch stopped at step {info['failed_step']}/{info['steps_total']}: "
+                f"{info['error']}",
+                Image(data=png, format="png"),
+            ]
+        return Image(data=png, format="png")
+    except Exception as exc:
+        return f"Error running gui_batch: {exc}"
+
+
+@mcp.tool(
+    name="wait_console_stable",
+    description=(
+        "Poll a node's LIVE console until its picture stops changing, WITHOUT "
+        "returning an image — for when you only need to know 'did my last "
+        "action finish rendering / did anything happen', not what it looks "
+        "like. Costs no screenshot tokens at all. Returns {\"stable\": bool, "
+        "\"waited_s\": float}; stable=False on timeout means it was still "
+        "actively redrawing — follow up with read_console/mouse_click to "
+        "actually look. Good after a click that triggers a page load or a "
+        "slow-drawing dialog, before deciding whether to capture a screenshot."
+    ),
+)
+async def wait_console_stable(lab_path: str, node_id: int, timeout: float = 3.0) -> str:
+    client = _get_client()
+    try:
+        res = await client.wait_console_stable(lab_path, node_id, timeout=timeout)
+        return _fmt(res)
+    except Exception as exc:
+        return f"Error waiting for console: {exc}"
 
 
 @mcp.tool(

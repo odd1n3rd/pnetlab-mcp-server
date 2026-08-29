@@ -190,13 +190,29 @@ class GuacScreen:
             screen.alpha_composite(self._layers[lid], (ax, ay))
         return screen
 
-    def png(self) -> bytes:
-        """Return the composited visible screen flattened onto black as PNG bytes."""
+    def snapshot(self, *, size: tuple[int, int] | None = None, grayscale: bool = False) -> Image.Image:
+        """Return the composited screen flattened onto black, optionally resized/grayscaled.
+
+        ``size`` resizes to an exact (w, h) — used both for the outgoing
+        "logical resolution" screenshots (see client.py's coordinate
+        scaling) and for cheap same-scale frame-to-frame comparisons in
+        :meth:`PNetLabClient.wait_console_stable`. ``grayscale`` drops color
+        for the latter case, where only "did pixels change" matters and RGB
+        precision would just be wasted comparison work.
+        """
         screen = self._compose()
         flat = Image.new("RGB", screen.size, (0, 0, 0))
         flat.paste(screen, (0, 0), screen)
+        if size is not None and size != flat.size:
+            flat = flat.resize(size, Image.BILINEAR)
+        if grayscale:
+            flat = flat.convert("L")
+        return flat
+
+    def png(self, *, size: tuple[int, int] | None = None) -> bytes:
+        """Return the composited visible screen flattened onto black as PNG bytes."""
         buf = io.BytesIO()
-        flat.save(buf, format="PNG")
+        self.snapshot(size=size).save(buf, format="PNG")
         return buf.getvalue()
 
 

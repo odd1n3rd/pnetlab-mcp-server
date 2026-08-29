@@ -50,6 +50,36 @@ _ENTER_KEYSYM = 65293  # X11 keysym for Return
 _SHIFT_L_KEYSYM = 0xFFE1
 _MOUSE_BUTTON_MASK = {"left": 1, "middle": 2, "right": 4}  # Guacamole mouse button bits
 
+# The Guacamole tunnel is opened at this real resolution (GUAC_WIDTH/HEIGHT in
+# _open_console_ws) — unchanged, so guacd/QEMU/the guest never see anything
+# different. Everything callers see (screenshots) and send (click/scroll
+# coordinates) instead uses this smaller "logical" resolution: read_console
+# and mouse_click's capture both downscale the composited PNG to this size,
+# and send_mouse scales incoming x/y UP to the real resolution before
+# forwarding to guacd. Callers therefore always click on what they just saw
+# — no separate scale-factor math — while paying for ~40% fewer image
+# tokens per screenshot than the uncompressed 1024x768 original. Same aspect
+# ratio (4:3) as the real resolution, so nothing gets stretched.
+_REAL_SIZE = (1024, 768)
+_LOGICAL_SIZE = (800, 600)
+
+
+def _to_real(x: int, y: int) -> tuple[int, int]:
+    """Scale a click/scroll coordinate from logical to real tunnel pixels."""
+    rw, rh = _REAL_SIZE
+    lw, lh = _LOGICAL_SIZE
+    return round(x * rw / lw), round(y * rh / lh)
+
+# C0 control characters whose ord() is NOT their X11 keysym. _send_char's
+# identity mapping (keysym = ord(ch)) only holds for printable Latin-1
+# (0x20-0xFF) — '\t' (0x09) and '\b' (0x08) need their own dedicated
+# function-key keysym (0xFF09 / 0xFF08), same idea as _ENTER_KEYSYM above.
+# Sending the raw ord() instead (as the code used to) delivers an inert
+# control byte: '\t' gets typed as a literal tab character instead of
+# moving focus to the next field, and '\b' does nothing predictable instead
+# of deleting a character.
+_CONTROL_KEYSYMS = {"\t": 0xFF09, "\b": 0xFF08}
+
 # Characters that need Shift on a standard US keyboard, mapped to their
 # unshifted base key. Only used when shift_wrap=True (see _send_char) —
 # for VNC-backed consoles (QEMU GUI nodes), guacd forwards the X11 keysym
@@ -83,15 +113,63 @@ async def _send_char(ws, ch: str, *, shift_wrap: bool) -> None:
     ``_SHIFTED_TO_BASE`` for why telnet-backed terminal consoles need the
     opposite handling.
     """
+    control = _CONTROL_KEYSYMS.get(ch)
+    if control is not None:
+        await ws.send(_guac_instr("key", control, 1))
+        await ws.send(_guac_instr("key", control, 0))
+        return
+    if shift_wrap:
+        # Defensively clear Shift before EVERY character, not just once at
+        # the start of a type call — a stray Shift-up dropped in transit
+        # (see the gap comment below) can leave it stuck "on" at the guest
+        # for the rest of THIS character stream too, not only across calls.
+        # A key-up when Shift is already up is a harmless no-op, so this
+        # costs nothing when everything's already in the expected state.
+        # (Independently arrived at and confirmed by a fork of this project
+        # hitting the same stuck-Shift bug: github.com/wannacry39/
+        # pnetlab-mcp-server, branch fix/vnc-shift-input.)
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
     base = _SHIFTED_TO_BASE.get(ch) if shift_wrap else None
     if base is not None:
+        # Small gaps around the modifier so a loaded guacd/QEMU can't
+        # coalesce or reorder the down/up pair — observed in the field as a
+        # Shift that gets stuck "on" at the guest, scrambling the case of
+        # everything typed afterwards (sometimes across unrelated later
+        # calls) until something clears it. See _release_shift.
         await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 1))
+        await asyncio.sleep(0.015)
         await ws.send(_guac_instr("key", ord(base), 1))
         await ws.send(_guac_instr("key", ord(base), 0))
+        await asyncio.sleep(0.015)
         await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
     else:
         await ws.send(_guac_instr("key", ord(ch), 1))
         await ws.send(_guac_instr("key", ord(ch), 0))
+
+
+def _char_settle(ch: str) -> float:
+    """Delay to hold after typing ``ch`` before sending the next character.
+
+    Tab moves keyboard focus to a different widget — verified live that
+    characters sent within the normal 0.02s cadence right after it land
+    nowhere (the guest hasn't finished the focus transition yet) or get
+    silently dropped. A longer settle specifically after Tab fixes this
+    without slowing down plain typing.
+    """
+    return 0.15 if ch == "\t" else 0.02
+
+
+async def _release_shift(ws) -> None:
+    """Defensively force Shift_L up on a console tunnel.
+
+    Self-heals a Shift left stuck "on" at the guest from a previous call
+    whose Shift-up event was lost in transit (see ``_send_char``) — send it
+    before typing (so this call starts from a clean slate even if a prior
+    one desynced) and after (so the console isn't left in a shifted state
+    for whoever uses it next).
+    """
+    with contextlib.suppress(Exception):
+        await ws.send(_guac_instr("key", _SHIFT_L_KEYSYM, 0))
 
 try:
     from websockets.exceptions import ConnectionClosed as _ConnectionClosed
@@ -743,7 +821,7 @@ class PNetLabClient:
 
     async def _send_console_once(
         self, node_id: int, commands: list[str], settle: float, per_line: float,
-        *, shift_wrap: bool,
+        *, shift_wrap: bool, press_enter: bool,
     ) -> None:
         """Single console attempt: open the tunnel, echo sync, type the lines.
 
@@ -766,13 +844,25 @@ class PNetLabClient:
         reader = asyncio.create_task(_pump_sync())
         try:
             await asyncio.sleep(settle)  # let the console settle / draw its prompt
+            if shift_wrap:
+                await _release_shift(ws)  # self-heal a Shift stuck from a prior call
+                await asyncio.sleep(0.1)  # let it land before real typing starts
             for line in commands:
                 for ch in line:
                     await _send_char(ws, ch, shift_wrap=shift_wrap)
-                    await asyncio.sleep(0.02)
-                await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
-                await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
+                    await asyncio.sleep(_char_settle(ch))
+                if press_enter:
+                    # The guest can still be processing the last character(s)
+                    # (worst case: a shift-wrapped symbol, a 4-message burst)
+                    # when Enter arrives — verified live that submitting
+                    # immediately can lose the tail of the line instead of
+                    # just delaying it. This settle is cheap next to that.
+                    await asyncio.sleep(0.2)
+                    await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
+                    await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
                 await asyncio.sleep(per_line)
+            if shift_wrap:
+                await _release_shift(ws)  # leave the console unshifted for next use
             await asyncio.sleep(1.5)
         finally:
             reader.cancel()
@@ -785,6 +875,7 @@ class PNetLabClient:
         node_id: int,
         commands: list[str],
         *,
+        press_enter: bool = True,
         settle: float = 2.5,
         per_line: float = 0.7,
         retries: int = 3,
@@ -792,11 +883,14 @@ class PNetLabClient:
     ) -> dict[str, Any]:
         """Type command lines on a node's LIVE console via the Guacamole tunnel.
 
-        Each string in ``commands`` is typed followed by Enter.  Write-side only
-        (the terminal is graphical) — verify effects with
-        :meth:`export_node_config` / :meth:`get_node_config`.  Use for what
-        push_config can't do: VPCS IPs, IOL dot1Q subinterface IPs, live ``write
-        mem``, etc.  Node must be running.
+        Each string in ``commands`` is typed followed by Enter, unless
+        ``press_enter=False`` — pass that when typing into a GUI field (a
+        browser/login form) where Enter would submit it prematurely; embed
+        ``\\t`` inside a line to move focus between fields instead of making
+        multiple calls. Write-side only (the terminal is graphical) — verify
+        effects with :meth:`export_node_config` / :meth:`get_node_config`.
+        Use for what push_config can't do: VPCS IPs, IOL dot1Q subinterface
+        IPs, live ``write mem``, etc.  Node must be running.
 
         A node's telnet console is single-connection; if it's held elsewhere (an
         open browser console tab, or a stuck line from prior use) guacd closes
@@ -814,7 +908,8 @@ class PNetLabClient:
             for attempt in range(1, max(1, retries) + 1):
                 try:
                     await self._send_console_once(
-                        node_id, commands, settle, per_line, shift_wrap=shift_wrap
+                        node_id, commands, settle, per_line,
+                        shift_wrap=shift_wrap, press_enter=press_enter,
                     )
                     return {"node_id": node_id, "lines_sent": len(commands), "attempts": attempt}
                 except _WS_CLOSED_EXC as exc:  # console contested — back off and retry
@@ -856,9 +951,14 @@ class PNetLabClient:
         type-then-capture) so the resulting frame can be returned as PNG —
         one tunnel session for both the action and its verification, instead
         of a second call re-opening a single-connection console.
+
+        ``x``/``y`` arrive in the logical (downscaled) coordinate space —
+        same one the returned/last-seen screenshot is in — and are scaled up
+        to the tunnel's real resolution here, once, before anything is sent.
         """
+        x, y = _to_real(x, y)
         ws = await self._open_console_ws(node_id)
-        screen = GuacScreen(1024, 768) if capture else None
+        screen = GuacScreen(*_REAL_SIZE) if capture else None
         leftover = ""
 
         async def _pump() -> None:
@@ -886,11 +986,16 @@ class PNetLabClient:
             await asyncio.sleep(0.05)
             if button:
                 mask = _MOUSE_BUTTON_MASK.get(button, _MOUSE_BUTTON_MASK["left"])
+                # Short, tight down/up/gap so a double/triple-click lands
+                # comfortably inside the guest's multi-click window (typically
+                # 250-500ms) even after network jitter — a slower cadence here
+                # was observed to sometimes register as separate single
+                # clicks instead of one double/triple-click.
                 for _ in range(max(1, clicks)):
                     await ws.send(_guac_instr("mouse", x, y, mask))
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(0.03)
                     await ws.send(_guac_instr("mouse", x, y, 0))
-                    await asyncio.sleep(0.12)
+                    await asyncio.sleep(0.08)
             if scroll:
                 mask = 8 if scroll > 0 else 16
                 for _ in range(abs(scroll)):
@@ -903,7 +1008,7 @@ class PNetLabClient:
             reader.cancel()
             with contextlib.suppress(Exception):
                 await ws.close()
-        return screen.png() if screen is not None else None
+        return screen.png(size=_LOGICAL_SIZE) if screen is not None else None
 
     async def send_mouse(
         self,
@@ -925,8 +1030,10 @@ class PNetLabClient:
         ``button`` is ``"left"``/``"middle"``/``"right"``, or ``None``/``""`` to
         just move the cursor without clicking. ``clicks`` repeats the click
         (2 for a double-click). ``scroll`` is wheel notches: positive scrolls
-        up, negative scrolls down. Coordinates are pixels in the console's
-        1024x768 framebuffer, matching what :meth:`read_console` returns.
+        up, negative scrolls down. Coordinates are pixels in the 800x600
+        logical framebuffer — matching what :meth:`read_console` and this
+        call's own capture return — scaled up to the real tunnel resolution
+        internally.
 
         When ``capture`` is true (default), the resulting frame is captured
         in the same tunnel session and returned as the second tuple element
@@ -967,6 +1074,251 @@ class PNetLabClient:
                 f"reload the node for a fresh console). Last: {last}"
             )
 
+    async def _run_gui_batch_once(
+        self, node_id: int, steps: list[dict[str, Any]], *,
+        settle: float, capture_wait: float, shift_wrap: bool,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Single batch attempt: one tunnel, N actions, one screenshot at the end.
+
+        This is the cost fix for GUI form-filling: a typical "click a field,
+        check focus, type, check the value, click Save, check the result"
+        dance was 4-6 separate ``mouse_click``/``read_console`` round trips —
+        4-6 full screenshots — for one logical operation. Steps run back to
+        back in the SAME tunnel session (same trick ``send_mouse(capture=True)``
+        already uses) and only the final state is captured.
+
+        A step failing aborts the remaining steps but still captures a
+        best-effort screenshot of the failure state — the caller sees what
+        went wrong instead of getting nothing.
+        """
+        ws = await self._open_console_ws(node_id)
+        screen = GuacScreen(*_REAL_SIZE)
+        leftover = ""
+        shift_released = False
+
+        async def _pump() -> None:
+            nonlocal leftover
+            try:
+                async for msg in ws:
+                    m = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
+                    instrs, leftover = parse_instructions(leftover + m)
+                    for instr in instrs:
+                        if instr and instr[0] == "sync":
+                            await ws.send(_guac_instr(*instr))
+                        screen.handle(instr)
+            except Exception:
+                pass
+
+        async def _do_click(spec: dict[str, Any]) -> None:
+            rx, ry = _to_real(int(spec["x"]), int(spec["y"]))
+            await ws.send(_guac_instr("mouse", rx, ry, 0))
+            await asyncio.sleep(0.05)
+            button = spec.get("button", "left")
+            if button:
+                mask = _MOUSE_BUTTON_MASK.get(button, _MOUSE_BUTTON_MASK["left"])
+                for _ in range(max(1, int(spec.get("clicks", 1)))):
+                    await ws.send(_guac_instr("mouse", rx, ry, mask))
+                    await asyncio.sleep(0.03)
+                    await ws.send(_guac_instr("mouse", rx, ry, 0))
+                    await asyncio.sleep(0.08)
+
+        async def _do_scroll(spec: dict[str, Any]) -> None:
+            rx, ry = _to_real(int(spec["x"]), int(spec["y"]))
+            amount = int(spec.get("amount", 1))
+            mask = 8 if amount > 0 else 16
+            for _ in range(abs(amount)):
+                await ws.send(_guac_instr("mouse", rx, ry, mask))
+                await asyncio.sleep(0.03)
+                await ws.send(_guac_instr("mouse", rx, ry, 0))
+                await asyncio.sleep(0.03)
+
+        async def _do_type(spec: dict[str, Any]) -> None:
+            nonlocal shift_released
+            if shift_wrap and not shift_released:
+                await _release_shift(ws)  # self-heal a Shift stuck from a prior call
+                await asyncio.sleep(0.1)
+                shift_released = True
+            press_enter = spec.get("press_enter", True)
+            for line in spec.get("commands", []):
+                for ch in line:
+                    await _send_char(ws, ch, shift_wrap=shift_wrap)
+                    await asyncio.sleep(_char_settle(ch))
+                if press_enter:
+                    await asyncio.sleep(0.2)  # let the tail land before submitting
+                    await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
+                    await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
+                await asyncio.sleep(0.3)
+
+        reader = asyncio.create_task(_pump())
+        error: str | None = None
+        failed_step = -1
+        steps_run = 0
+        try:
+            await asyncio.sleep(settle)
+            for i, step in enumerate(steps):
+                try:
+                    if "click" in step:
+                        await _do_click(step["click"])
+                    elif "scroll" in step:
+                        await _do_scroll(step["scroll"])
+                    elif "type" in step:
+                        await _do_type(step["type"])
+                    elif "wait_ms" in step:
+                        await asyncio.sleep(float(step["wait_ms"]) / 1000)
+                    else:
+                        raise ValueError(f"unknown step kind: {list(step)!r}")
+                    steps_run += 1
+                    # A click immediately followed by keystrokes with no gap
+                    # was observed to drop the first few characters — the
+                    # guest is still processing the focus-change/redraw from
+                    # the click when typing starts. One settle gap between
+                    # every step (cheap; this never touches the wire) instead
+                    # of trying to special-case which step pairs need it.
+                    await asyncio.sleep(0.15)
+                except _WS_CLOSED_EXC:
+                    raise  # contention — let the caller's retry loop handle it
+                except Exception as exc:  # noqa: BLE001 - reported to the caller, not swallowed
+                    error = str(exc)
+                    failed_step = i
+                    break
+            if shift_wrap and shift_released:
+                await _release_shift(ws)  # leave the console unshifted for next use
+            await asyncio.sleep(capture_wait)
+        finally:
+            reader.cancel()
+            with contextlib.suppress(Exception):
+                await ws.close()
+        info = {
+            "node_id": node_id, "steps_total": len(steps), "steps_run": steps_run,
+            "error": error, "failed_step": failed_step if error else None,
+        }
+        return info, screen.png(size=_LOGICAL_SIZE)
+
+    async def run_gui_batch(
+        self,
+        lab_path: str,
+        node_id: int,
+        steps: list[dict[str, Any]],
+        *,
+        settle: float = 1.0,
+        capture_wait: float = 1.0,
+        retries: int = 3,
+        retry_wait: float = 8.0,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Run a sequence of click/type/scroll/wait steps in ONE tunnel session.
+
+        Each ``step`` is one of ``{"click": {"x","y","button"?,"clicks"?}}``,
+        ``{"type": {"commands": [...], "press_enter"?}}``,
+        ``{"scroll": {"x","y","amount"}}``, or ``{"wait_ms": N}`` — same shapes
+        and coordinate space (logical, see :func:`_to_real`) as
+        :meth:`send_mouse`/:meth:`send_console`. Returns one screenshot after
+        the last step (or after whichever step failed), instead of the
+        per-step screenshot a hand-rolled click/check/type/check/save/check
+        sequence would cost.
+
+        Use this for a multi-field GUI form; use ``send_mouse``/``send_console``
+        directly for a single action where you need to inspect the result
+        before deciding the next step.
+        """
+        await self._ensure_lab(lab_path)
+        shift_wrap = await self._console_shift_wrap(lab_path, node_id)
+        async with self._node_lock(node_id):
+            last: Exception | None = None
+            for attempt in range(1, max(1, retries) + 1):
+                try:
+                    info, png = await self._run_gui_batch_once(
+                        node_id, steps, settle=settle, capture_wait=capture_wait,
+                        shift_wrap=shift_wrap,
+                    )
+                    info["attempts"] = attempt
+                    return info, png
+                except _WS_CLOSED_EXC as exc:
+                    last = exc
+                    logger.info(
+                        "Console for node %s closed (%s) during gui_batch; attempt %d/%d, "
+                        "retrying in %.0fs", node_id, exc, attempt, retries, retry_wait,
+                    )
+                    if attempt < retries:
+                        await asyncio.sleep(retry_wait)
+            raise PNetLabClientError(
+                f"Console for node {node_id} was unavailable after {retries} attempts "
+                f"(single-connection — close any open browser console tab for it, or "
+                f"reload the node for a fresh console). Last: {last}"
+            )
+
+    async def wait_console_stable(
+        self,
+        lab_path: str,
+        node_id: int,
+        *,
+        timeout: float = 3.0,
+        poll_interval: float = 0.15,
+        min_stable_ms: float = 300,
+        change_threshold: float = 0.02,
+    ) -> dict[str, Any]:
+        """Poll the console until its picture stops changing — no image returned.
+
+        For the common case where an agent only needs to know "did my last
+        action finish rendering" or "did anything happen at all", not what it
+        looks like. Compares small (128px-wide) grayscale snapshots of the
+        composited frame at ``poll_interval`` — cheap server-side pixel-diff
+        math, never encoded to PNG or sent anywhere — until no snapshot pair
+        differs by more than ``change_threshold`` (fraction of pixels changed,
+        0-1) for ``min_stable_ms`` straight, or ``timeout`` elapses.
+
+        Returns ``{"stable": bool, "waited_s": float}``. ``stable=False`` on
+        timeout means the screen was still actively changing — worth an actual
+        ``read_console``/``mouse_click`` capture to see what's going on.
+        """
+        from PIL import ImageChops  # local import: only needed by this path
+
+        await self._ensure_lab(lab_path)
+        async with self._node_lock(node_id):
+            ws = await self._open_console_ws(node_id)
+            screen = GuacScreen(*_REAL_SIZE)
+            leftover = ""
+
+            async def _pump() -> None:
+                nonlocal leftover
+                try:
+                    async for msg in ws:
+                        m = msg if isinstance(msg, str) else msg.decode("utf-8", "replace")
+                        instrs, leftover = parse_instructions(leftover + m)
+                        for instr in instrs:
+                            if instr and instr[0] == "sync":
+                                await ws.send(_guac_instr(*instr))
+                            screen.handle(instr)
+                except Exception:
+                    pass
+
+            reader = asyncio.create_task(_pump())
+            sample_size = (128, 96)
+            try:
+                started = time.monotonic()
+                await asyncio.sleep(poll_interval)
+                last = screen.snapshot(size=sample_size, grayscale=True)
+                stable_for = 0.0
+                while True:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        return {"stable": False, "waited_s": round(elapsed, 2)}
+                    await asyncio.sleep(poll_interval)
+                    now = screen.snapshot(size=sample_size, grayscale=True)
+                    diff = ImageChops.difference(last, now)
+                    changed_px = sum(1 for p in diff.getdata() if p > 16)
+                    frac = changed_px / (sample_size[0] * sample_size[1])
+                    last = now
+                    if frac <= change_threshold:
+                        stable_for += poll_interval
+                        if stable_for * 1000 >= min_stable_ms:
+                            return {"stable": True, "waited_s": round(time.monotonic() - started, 2)}
+                    else:
+                        stable_for = 0.0
+            finally:
+                reader.cancel()
+                with contextlib.suppress(Exception):
+                    await ws.close()
+
     async def read_console(
         self,
         lab_path: str,
@@ -995,7 +1347,7 @@ class PNetLabClient:
         shift_wrap = await self._console_shift_wrap(lab_path, node_id)
         async with self._node_lock(node_id):
             ws = await self._open_console_ws(node_id)
-            screen = GuacScreen(1024, 768)
+            screen = GuacScreen(*_REAL_SIZE)
             leftover = ""
 
             async def _pump() -> None:
@@ -1014,26 +1366,36 @@ class PNetLabClient:
             async def _type(line: str) -> None:
                 for ch in line:
                     await _send_char(ws, ch, shift_wrap=shift_wrap)
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(_char_settle(ch))
+                await asyncio.sleep(0.2)  # let the tail land before submitting
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 1))
                 await ws.send(_guac_instr("key", _ENTER_KEYSYM, 0))
 
             reader = asyncio.create_task(_pump())
             try:
                 await asyncio.sleep(settle)  # let guacd replay the current screen
+                if shift_wrap:
+                    await _release_shift(ws)  # self-heal a Shift stuck from a prior call
+                    await asyncio.sleep(0.1)  # let it land before real typing starts
                 if commands:
                     for line in commands:
                         await _type(line)
                         await asyncio.sleep(per_line)
-                else:
-                    # nudge so a fresh prompt is drawn even on an idle console
+                elif not shift_wrap:
+                    # Nudge so a fresh prompt is drawn even on an idle CLI
+                    # console. Skipped on VNC/GUI consoles: a bare Enter
+                    # there can submit whatever form/dialog happens to be
+                    # focused (e.g. a login screen) instead of just
+                    # refreshing the display.
                     await _type("")
+                if shift_wrap:
+                    await _release_shift(ws)  # leave the console unshifted for next use
                 await asyncio.sleep(capture)  # collect the resulting draws
             finally:
                 reader.cancel()
                 with contextlib.suppress(Exception):
                     await ws.close()
-            return screen.png()
+            return screen.png(size=_LOGICAL_SIZE)
 
     # --- lab management (Laravel /store admin API) -------------------------
 
@@ -1076,6 +1438,13 @@ class PNetLabClient:
         Returns one entry per running pod: lab path, session id, pod, and the
         count of running nodes. A lab appears here (blocking file-delete with
         ``error_lab_running``) whenever it has an open pod, even with 0 running nodes.
+
+        ``running_nodes`` is ``lab_session_running`` straight from PNETLab's
+        own admin API — observed to read 0 for a pod with nodes that
+        ``get_node_status`` confirms are actually running (a stale/lazily
+        updated counter on the server side, not something this client
+        computes). Don't trust it as a "nothing is running" signal; check
+        ``get_node_status``/``find_node`` per node instead.
         """
         data = await self._api_post(
             "/store/public/admin/lab_sessions/filter",
